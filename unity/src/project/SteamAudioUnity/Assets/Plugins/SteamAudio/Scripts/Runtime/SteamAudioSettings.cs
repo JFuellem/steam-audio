@@ -1,4 +1,4 @@
-﻿//
+//
 // Copyright 2017-2023 Valve Corporation.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -28,6 +28,25 @@ namespace SteamAudio
         Wwise
     }
 
+    public enum OutputMode
+    {
+        Auto,
+        Headphones,
+        Speakers
+    }
+
+    public enum OutputSpeakerLayout
+    {
+        FromOutputFormat,
+        Mono,
+        Stereo,
+        Quadraphonic,
+        Surround_5_0,
+        Surround_5_1,
+        Surround_7_1,
+        Surround_7_1_4
+    }
+
     [CreateAssetMenu(menuName = "Steam Audio/Steam Audio Settings")]
     public class SteamAudioSettings : ScriptableObject
     {
@@ -36,6 +55,8 @@ namespace SteamAudio
 
         [Header("HRTF Settings")]
         public bool hrtfDisabled = false;
+        public OutputMode outputMode = OutputMode.Auto;
+        public OutputSpeakerLayout outputSpeakerLayout = OutputSpeakerLayout.FromOutputFormat;
         public bool perspectiveCorrection = false;
         [Range(.25f, 4.0f)]
         public float perspectiveCorrectionFactor = 1.0f;

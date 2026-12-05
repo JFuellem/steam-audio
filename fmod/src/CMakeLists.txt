@@ -36,6 +36,14 @@ set(SRC_FMOD
     spatialize_effect.cpp
     reverb_effect.cpp
     mix_return_effect.cpp
+    spherical_mesh.h
+    spherical_mesh.cpp
+    spectral_hrtf.h
+    spectral_hrtf.cpp
+    spectral_binaural_effect.h
+    spectral_binaural_effect.cpp
+    speaker_panning_effect.h
+    speaker_panning_effect.cpp
     phonon_fmod.plugin.js
 )
 

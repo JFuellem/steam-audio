@@ -22,6 +22,8 @@
 #include <cmath>
 
 #include "steamaudio_fmod.h"
+#include "spectral_binaural_effect.h"
+#include "speaker_panning_effect.h"
 
 namespace SteamAudioFMOD {
 
@@ -67,6 +69,8 @@ FMOD_DSP_PARAMETER_DESC gParams[] = {
     { FMOD_DSP_PARAMETER_TYPE_INT, "OutputFormat", "", "Output Format" },
     { FMOD_DSP_PARAMETER_TYPE_BOOL, "PathNormEQ", "", "Normalize pathing EQ." },
     { FMOD_DSP_PARAMETER_TYPE_INT, "DAOverride", "", "Override event min/max distance." },
+    { FMOD_DSP_PARAMETER_TYPE_FLOAT, "LFELevel", "dB", "Level of the input's LFE channel." },
+    { FMOD_DSP_PARAMETER_TYPE_FLOAT, "LFESend", "dB", "Direct sound sent to the LFE speaker." },
 };
 
 static_assert(sizeof(gParams) / sizeof(gParams[0]) == IPL_SPATIALIZE_NUM_PARAMS,
@@ -76,12 +80,23 @@ FMOD_DSP_PARAMETER_DESC* gParamsArray[IPL_SPATIALIZE_NUM_PARAMS];
 
 const char* gParameterApplyTypeValues[] = {"Off", "Simulation-Defined", "User-Defined"};
 const char* gDistanceAttenuationTypeValues[] = {"Off", "Physics-Based", "Curve-Driven"};
-const char* gHRTFInterpolationValues[] = {"Nearest", "Bilinear"};
+const char* gHRTFInterpolationValues[] = {"Nearest", "Bilinear", "Spectral"};
 const char* gTransmissionTypeValues[] = {"Frequency Independent", "Frequency Dependent"};
 // Index 3 is FMOD_DSP_PAN_3D_ROLLOFF_INVERSETAPERED. Older Studio labeled this slot Inverse Squared.
 const char* gRolloffTypeValues[] = {"Linear Squared", "Linear", "Inverse", "Inverse Tapered", "Custom"};
 const char* gOutputFormatValues[] = {"From Mixer", "From Final Out", "From Input"};
 const char* gOverrideValues[] = {"Off", "On"};
+
+// LFE level and send at or below this are off.
+const float kMinLFEDecibels = -80.0f;
+
+float lfeGainForDecibels(float decibels)
+{
+    if (!std::isfinite(decibels) || decibels <= kMinLFEDecibels)
+        return 0.0f;
+
+    return powf(10.0f, decibels / 20.0f);
+}
 
 void initParamDescs()
 {
@@ -99,7 +114,7 @@ void initParamDescs()
     gParams[IPL_SPATIALIZE_APPLY_TRANSMISSION].intdesc = {0, 2, 0, false, gParameterApplyTypeValues};
     gParams[IPL_SPATIALIZE_APPLY_REFLECTIONS].booldesc = {false};
     gParams[IPL_SPATIALIZE_APPLY_PATHING].booldesc = {false};
-    gParams[IPL_SPATIALIZE_HRTF_INTERPOLATION].intdesc = {0, 1, 0, false, gHRTFInterpolationValues};
+    gParams[IPL_SPATIALIZE_HRTF_INTERPOLATION].intdesc = {0, 2, 2, false, gHRTFInterpolationValues};
     gParams[IPL_SPATIALIZE_DISTANCEATTENUATION].floatdesc = {0.0f, 1.0f, 1.0f};
     gParams[IPL_SPATIALIZE_DISTANCEATTENUATION_ROLLOFFTYPE].intdesc = {0, 4, 2, false, gRolloffTypeValues};
     gParams[IPL_SPATIALIZE_DISTANCEATTENUATION_MINDISTANCE].floatdesc = {0.0f, 10000.0f, 1.0f};
@@ -127,6 +142,8 @@ void initParamDescs()
     gParams[IPL_SPATIALIZE_OUTPUT_FORMAT].intdesc = {0, 2, 0, false, gOutputFormatValues};
     gParams[IPL_SPATIALIZE_NORMALIZE_PATHING_EQ].booldesc = {false};
     gParams[IPL_SPATIALIZE_DISTANCEATTENUATION_OVERRIDE].intdesc = {0, 1, 0, false, gOverrideValues};
+    gParams[IPL_SPATIALIZE_LFE_LEVEL].floatdesc = {kMinLFEDecibels, 20.0f, 0.0f};
+    gParams[IPL_SPATIALIZE_LFE_SEND].floatdesc = {kMinLFEDecibels, 0.0f, kMinLFEDecibels};
 }
 
 struct State
@@ -141,7 +158,7 @@ struct State
     bool applyReflections;
     bool applyPathing;
     bool directBinaural;
-    IPLHRTFInterpolation hrtfInterpolation;
+    ParameterHRTFInterpolationType hrtfInterpolation;
     float distanceAttenuation;
     FMOD_DSP_PAN_3D_ROLLOFF_TYPE distanceAttenuationRolloffType;
     float distanceAttenuationMinDistance;
@@ -163,6 +180,8 @@ struct State
     FMOD_DSP_PARAMETER_ATTENUATION_RANGE attenuationRange;
     std::atomic<bool> attenuationRangeSet;
     ParameterSpeakerFormatType outputFormat;
+    float lfeLevel;     // dB
+    float lfeSend;      // dB
 
     IPLSource simulationSource[2];
     std::atomic<bool> newSimulationSourceWritten;
@@ -173,16 +192,21 @@ struct State
     float prevReflectionsMixLevel;
     float prevPathingMixLevel;
 
+    // Linear LFE gains reached at the end of the previous frame, ramped from each frame.
+    float prevLFEGain;
+    float prevLFESendGain;
+
     IPLAudioBuffer inBuffer;
     IPLAudioBuffer outBuffer;
     IPLAudioBuffer directBuffer;
     IPLAudioBuffer monoBuffer;
+    IPLAudioBuffer lfeBuffer;           // The input's LFE channel after the direct effect, or silence.
     IPLAudioBuffer reflectionsBuffer;
     IPLAudioBuffer reflectionsSpatializedBuffer;
 
-    IPLPanningEffect panningEffect;
-    IPLPanningEffectSettings panningEffectSettingsBackup;
     IPLBinauralEffect binauralEffect;
+    std::unique_ptr<SpectralBinauralEffect> spectralBinauralEffect;
+    SpeakerPanningEffect speakerPanningEffects[2];
     IPLDirectEffect directEffect;
     IPLDirectEffectSettings directEffectSettingsBackup;
     IPLReflectionEffect reflectionEffect;
@@ -192,15 +216,26 @@ struct State
     IPLAmbisonicsDecodeEffect ambisonicsEffect;
     IPLAmbisonicsDecodeEffectSettings ambisonicsEffectSettingsBackup;
 
-    IPLAudioEffectState panningState;
     IPLAudioEffectState binauralState;
+    IPLAudioEffectState spectralBinauralState;
     IPLAudioEffectState directState;
     IPLAudioEffectState reflectionState;
     IPLAudioEffectState pathState;
     IPLAudioEffectState ambisonicsState;
     bool hasTail;
     bool shouldProcessTail;
+
+    // The format the direct path renders to. When it changes, the previous format keeps rendering into fadeBuffer
+    // and is crossfaded out over kOutputFadeSamples. Each format being rendered uses its own speaker panning effect.
+    OutputFormat renderedFormat;
+    OutputFormat fadingFormat;
+    bool hasRenderedFormat;
+    int outputFadePosition;
+    int activeSpeakerPanningEffect;
+    IPLAudioBuffer fadeBuffer;
 };
+
+const int kOutputFadeSamples = 1024;
 
 enum InitFlags
 {
@@ -232,8 +267,9 @@ InitFlags lazyInit(FMOD_DSP_STATE* state,
     if (!gContext)
         return initFlags;
 
-    if (!gHRTF[1])
-        return initFlags;
+    // gHRTF[1] is null if Steam Audio couldn't create its HRTF at this sampling rate (it has data for 24, 44.1 and
+    // 48 kHz). The direct path still renders then, binaurally with the spectral HRTF; effects that need Steam Audio's
+    // HRTF are not created.
 
     auto effect = reinterpret_cast<State*>(state->plugindata);
 
@@ -241,34 +277,16 @@ InitFlags lazyInit(FMOD_DSP_STATE* state,
 
     if (numChannelsOut > 0)
     {
-        if (effect->panningEffect && effect->panningEffectSettingsBackup.speakerLayout.type != speakerLayoutForNumChannels(numChannelsOut).type)
+        // There is no HRTF if Steam Audio couldn't create one at this sampling rate.
+        if (!effect->binauralEffect && gHRTF[1])
         {
-            iplPanningEffectReset(effect->panningEffect);
-            iplPanningEffectRelease(&effect->panningEffect);
+            IPLBinauralEffectSettings effectSettings;
+            effectSettings.hrtf = gHRTF[1];
+
+            status = iplBinauralEffectCreate(gContext, &audioSettings, &effectSettings, &effect->binauralEffect);
         }
 
-        if (!effect->panningEffect)
-        {
-            IPLPanningEffectSettings effectSettings{};
-            effectSettings.speakerLayout = speakerLayoutForNumChannels(numChannelsOut);
-
-            status = iplPanningEffectCreate(gContext, &audioSettings, &effectSettings, &effect->panningEffect);
-
-            effect->panningEffectSettingsBackup = effectSettings;
-        }
-
-        if (status == IPL_STATUS_SUCCESS)
-        {
-            if (!effect->binauralEffect)
-            {
-                IPLBinauralEffectSettings effectSettings;
-                effectSettings.hrtf = gHRTF[1];
-
-                status = iplBinauralEffectCreate(gContext, &audioSettings, &effectSettings, &effect->binauralEffect);
-            }
-        }
-
-        if (status == IPL_STATUS_SUCCESS)
+        if (status == IPL_STATUS_SUCCESS && effect->binauralEffect)
             initFlags = static_cast<InitFlags>(initFlags | INIT_BINAURALEFFECT);
     }
 
@@ -326,13 +344,13 @@ InitFlags lazyInit(FMOD_DSP_STATE* state,
     {
         status = IPL_STATUS_SUCCESS;
 
-        if (effect->pathEffect && effect->pathEffectSettingsBackup.speakerLayout.type != speakerLayoutForNumChannels(numChannelsOut).type)
+        if (effect->pathEffect && !isSameSpeakerLayout(effect->pathEffectSettingsBackup.speakerLayout, speakerLayoutForNumChannels(numChannelsOut)))
         {
             iplPathEffectReset(effect->pathEffect);
             iplPathEffectRelease(&effect->pathEffect);
         }
 
-        if (!effect->pathEffect)
+        if (!effect->pathEffect && gHRTF[1])
         {
             IPLPathEffectSettings effectSettings{};
             effectSettings.maxOrder = gSimulationSettings.maxOrder;
@@ -345,7 +363,7 @@ InitFlags lazyInit(FMOD_DSP_STATE* state,
             effect->pathEffectSettingsBackup = effectSettings;
         }
 
-        if (status == IPL_STATUS_SUCCESS)
+        if (status == IPL_STATUS_SUCCESS && effect->pathEffect)
             initFlags = static_cast<InitFlags>(initFlags | INIT_PATHEFFECT);
     }
 
@@ -353,13 +371,13 @@ InitFlags lazyInit(FMOD_DSP_STATE* state,
     {
         status = IPL_STATUS_SUCCESS;
 
-        if (effect->ambisonicsEffect && effect->ambisonicsEffectSettingsBackup.speakerLayout.type != speakerLayoutForNumChannels(numChannelsOut).type)
+        if (effect->ambisonicsEffect && !isSameSpeakerLayout(effect->ambisonicsEffectSettingsBackup.speakerLayout, speakerLayoutForNumChannels(numChannelsOut)))
         {
             iplAmbisonicsDecodeEffectReset(effect->ambisonicsEffect);
             iplAmbisonicsDecodeEffectRelease(&effect->ambisonicsEffect);
         }
 
-        if (!effect->ambisonicsEffect)
+        if (!effect->ambisonicsEffect && gHRTF[1])
         {
             IPLAmbisonicsDecodeEffectSettings effectSettings;
             effectSettings.speakerLayout = speakerLayoutForNumChannels(numChannelsOut);
@@ -371,7 +389,7 @@ InitFlags lazyInit(FMOD_DSP_STATE* state,
             effect->ambisonicsEffectSettingsBackup = effectSettings;
         }
 
-        if (status == IPL_STATUS_SUCCESS)
+        if (status == IPL_STATUS_SUCCESS && effect->ambisonicsEffect)
             initFlags = static_cast<InitFlags>(initFlags | INIT_AMBISONICSEFFECT);
     }
 
@@ -399,6 +417,12 @@ InitFlags lazyInit(FMOD_DSP_STATE* state,
 
         if (!effect->monoBuffer.data)
             success |= iplAudioBufferAllocate(gContext, 1, audioSettings.frameSize, &effect->monoBuffer);
+
+        if (!effect->lfeBuffer.data)
+            success |= iplAudioBufferAllocate(gContext, 1, audioSettings.frameSize, &effect->lfeBuffer);
+
+        if (!effect->fadeBuffer.data)
+            success |= iplAudioBufferAllocate(gContext, SpeakerPanningEffect::kMaxChannels, audioSettings.frameSize, &effect->fadeBuffer);
 
         initFlags = success == IPL_STATUS_SUCCESS ? static_cast<InitFlags>(initFlags | INIT_DIRECTAUDIOBUFFERS) : initFlags;
 
@@ -440,7 +464,7 @@ void reset(FMOD_DSP_STATE* state)
     effect->applyReflections = false;
     effect->applyPathing = false;
     effect->directBinaural = true;
-    effect->hrtfInterpolation = IPL_HRTFINTERPOLATION_NEAREST;
+    effect->hrtfInterpolation = PARAMETER_HRTF_SPECTRAL;
     effect->distanceAttenuation = 1.0f;
     effect->distanceAttenuationRolloffType = FMOD_DSP_PAN_3D_ROLLOFF_INVERSE;
     effect->distanceAttenuationMinDistance = 1.0f;
@@ -466,6 +490,8 @@ void reset(FMOD_DSP_STATE* state)
     effect->attenuationRange.max = 20.0f;
     effect->attenuationRangeSet = false;
     effect->outputFormat = ParameterSpeakerFormatType::PARAMETER_FROM_MIXER;
+    effect->lfeLevel = 0.0f;
+    effect->lfeSend = kMinLFEDecibels;
 
     effect->simulationSource[0] = nullptr;
     effect->simulationSource[1] = nullptr;
@@ -476,21 +502,35 @@ void reset(FMOD_DSP_STATE* state)
     effect->lastDistanceAttenuation = 1.0f;
     effect->prevReflectionsMixLevel = 0.0f;
     effect->prevPathingMixLevel = 0.0f;
+    effect->prevLFEGain = lfeGainForDecibels(effect->lfeLevel);
+    effect->prevLFESendGain = lfeGainForDecibels(effect->lfeSend);
 
-    effect->panningState = IPL_AUDIOEFFECTSTATE_TAILCOMPLETE;
     effect->binauralState = IPL_AUDIOEFFECTSTATE_TAILCOMPLETE;
+    effect->spectralBinauralState = IPL_AUDIOEFFECTSTATE_TAILCOMPLETE;
     effect->directState = IPL_AUDIOEFFECTSTATE_TAILCOMPLETE;
     effect->reflectionState = IPL_AUDIOEFFECTSTATE_TAILCOMPLETE;
     effect->pathState = IPL_AUDIOEFFECTSTATE_TAILCOMPLETE;
     effect->ambisonicsState = IPL_AUDIOEFFECTSTATE_TAILCOMPLETE;
     effect->hasTail = false;
     effect->shouldProcessTail = false;
+
+    effect->renderedFormat = {false, 0};
+    effect->fadingFormat = {false, 0};
+    effect->hasRenderedFormat = false;
+    effect->outputFadePosition = kOutputFadeSamples;
+    effect->activeSpeakerPanningEffect = 0;
 }
 
 FMOD_RESULT F_CALL create(FMOD_DSP_STATE* state)
 {
     state->plugindata = new State();
     reset(state);
+
+    // Prepares the spectral HRTF here rather than in the mixer thread. It is shared by all effects.
+    auto samplingRate = 0;
+    state->functions->getsamplerate(state, &samplingRate);
+    reinterpret_cast<State*>(state->plugindata)->spectralBinauralEffect.reset(new SpectralBinauralEffect(samplingRate));
+
     lazyInit(state, 0, 0);
     return FMOD_OK;
 }
@@ -503,10 +543,11 @@ FMOD_RESULT F_CALL release(FMOD_DSP_STATE* state)
     iplAudioBufferFree(gContext, &effect->outBuffer);
     iplAudioBufferFree(gContext, &effect->directBuffer);
     iplAudioBufferFree(gContext, &effect->monoBuffer);
+    iplAudioBufferFree(gContext, &effect->lfeBuffer);
     iplAudioBufferFree(gContext, &effect->reflectionsBuffer);
     iplAudioBufferFree(gContext, &effect->reflectionsSpatializedBuffer);
+    iplAudioBufferFree(gContext, &effect->fadeBuffer);
 
-    iplPanningEffectRelease(&effect->panningEffect);
     iplBinauralEffectRelease(&effect->binauralEffect);
     iplDirectEffectRelease(&effect->directEffect);
     iplReflectionEffectRelease(&effect->reflectionEffect);
@@ -517,7 +558,7 @@ FMOD_RESULT F_CALL release(FMOD_DSP_STATE* state)
     iplSourceRelease(&effect->simulationSource[0]);
     iplSourceRelease(&effect->simulationSource[1]);
 
-    delete state->plugindata;
+    delete effect;
 
     return FMOD_OK;
 }
@@ -662,6 +703,12 @@ FMOD_RESULT F_CALL getFloat(FMOD_DSP_STATE* state,
     case IPL_SPATIALIZE_PATHING_MIXLEVEL:
         *value = effect->pathingMixLevel;
         break;
+    case IPL_SPATIALIZE_LFE_LEVEL:
+        *value = effect->lfeLevel;
+        break;
+    case IPL_SPATIALIZE_LFE_SEND:
+        *value = effect->lfeSend;
+        break;
     default:
         return FMOD_ERR_INVALID_PARAM;
     }
@@ -764,7 +811,7 @@ FMOD_RESULT F_CALL setInt(FMOD_DSP_STATE* state,
         effect->applyTransmission = static_cast<ParameterApplyType>(value);
         break;
     case IPL_SPATIALIZE_HRTF_INTERPOLATION:
-        effect->hrtfInterpolation = static_cast<IPLHRTFInterpolation>(value);
+        effect->hrtfInterpolation = static_cast<ParameterHRTFInterpolationType>(value);
         break;
     case IPL_SPATIALIZE_DISTANCEATTENUATION_ROLLOFFTYPE:
         effect->distanceAttenuationRolloffType = static_cast<FMOD_DSP_PAN_3D_ROLLOFF_TYPE>(value);
@@ -851,6 +898,12 @@ FMOD_RESULT F_CALL setFloat(FMOD_DSP_STATE* state,
         break;
     case IPL_SPATIALIZE_PATHING_MIXLEVEL:
         effect->pathingMixLevel = value;
+        break;
+    case IPL_SPATIALIZE_LFE_LEVEL:
+        effect->lfeLevel = value;
+        break;
+    case IPL_SPATIALIZE_LFE_SEND:
+        effect->lfeSend = value;
         break;
     default:
         return FMOD_ERR_INVALID_PARAM;
@@ -1107,6 +1160,188 @@ void updateOverallGain(FMOD_DSP_STATE* state,
     effect->overallGain.linear_gain_additive = 0.0f; // this is 0, as this is a volume Fmod sends to "behind the scenes" cooperative plugins, and we don't currently have that
 }
 
+// Switches the direct path to a new output format, crossfading from the current one.
+void updateRenderedFormat(State* effect,
+                          const OutputFormat& format)
+{
+    if (!effect->hasRenderedFormat)
+    {
+        effect->renderedFormat = format;
+        effect->hasRenderedFormat = true;
+        effect->outputFadePosition = kOutputFadeSamples;
+        return;
+    }
+
+    if (format == effect->renderedFormat)
+        return;
+
+    if (effect->outputFadePosition < kOutputFadeSamples && format == effect->fadingFormat)
+    {
+        // Switching back during a crossfade reverses it from where it is.
+        effect->outputFadePosition = kOutputFadeSamples - effect->outputFadePosition;
+    }
+    else
+    {
+        // The renderer for the new format starts fresh. (Only one of the two formats can be binaural.)
+        effect->outputFadePosition = 0;
+        effect->speakerPanningEffects[1 - effect->activeSpeakerPanningEffect].reset();
+
+        if (format.binaural)
+        {
+            effect->spectralBinauralEffect->reset();
+            effect->spectralBinauralState = IPL_AUDIOEFFECTSTATE_TAILCOMPLETE;
+
+            if (effect->binauralEffect)
+                iplBinauralEffectReset(effect->binauralEffect);
+            effect->binauralState = IPL_AUDIOEFFECTSTATE_TAILCOMPLETE;
+        }
+    }
+
+    effect->fadingFormat = effect->renderedFormat;
+    effect->renderedFormat = format;
+    effect->activeSpeakerPanningEffect = 1 - effect->activeSpeakerPanningEffect;
+}
+
+// Renders the direct sound (in directBuffer, and downmixed in monoBuffer) in an output format, into the first channels
+// of out. Returns true if the effect used has a tail remaining.
+bool renderDirectSound(State* effect,
+                      const OutputFormat& format,
+                      int speakerPanningEffect,
+                      bool renderTail,
+                      const IPLVector3& direction,
+                      IPLAudioBuffer& out)
+{
+    if (format.binaural && effect->directBinaural)
+    {
+        IPLAudioBuffer stereoOut{2, out.numSamples, out.data};
+
+        if (effect->hrtfInterpolation == PARAMETER_HRTF_SPECTRAL || !effect->binauralEffect)
+        {
+            if (renderTail)
+            {
+                if (effect->spectralBinauralState == IPL_AUDIOEFFECTSTATE_TAILREMAINING)
+                    effect->spectralBinauralState = effect->spectralBinauralEffect->tail(out.numSamples, stereoOut);
+            }
+            else
+            {
+                effect->spectralBinauralState = effect->spectralBinauralEffect->apply(direction, effect->monoBuffer.data[0], out.numSamples, stereoOut);
+            }
+
+            return (effect->spectralBinauralState == IPL_AUDIOEFFECTSTATE_TAILREMAINING);
+        }
+
+        if (renderTail)
+        {
+            if (effect->binauralState == IPL_AUDIOEFFECTSTATE_TAILREMAINING)
+                effect->binauralState = iplBinauralEffectGetTail(effect->binauralEffect, &stereoOut);
+        }
+        else
+        {
+            IPLBinauralEffectParams binauralParams{};
+            binauralParams.direction = direction;
+            binauralParams.interpolation = (effect->hrtfInterpolation == PARAMETER_HRTF_NEAREST) ? IPL_HRTFINTERPOLATION_NEAREST : IPL_HRTFINTERPOLATION_BILINEAR;
+            binauralParams.spatialBlend = 1.0f;
+            binauralParams.hrtf = gHRTF[0];
+
+            // The binaural effect only takes mono or stereo input.
+            auto& binauralIn = (effect->directBuffer.numChannels <= 2) ? effect->directBuffer : effect->monoBuffer;
+            effect->binauralState = iplBinauralEffectApply(effect->binauralEffect, &binauralParams, &binauralIn, &stereoOut);
+        }
+
+        return (effect->binauralState == IPL_AUDIOEFFECTSTATE_TAILREMAINING);
+    }
+
+    // Speakers are as loud as binaural rendering, on average over directions.
+    if (!renderTail)
+    {
+        auto level = effect->spectralBinauralEffect->hrtf().speakerLevel();
+        effect->speakerPanningEffects[speakerPanningEffect].apply(direction, level, format.numChannels, effect->monoBuffer.data[0], out.numSamples, out);
+    }
+
+    return false;
+}
+
+// Linear gains of the LFE stage, ramped over a frame.
+struct LFEGains
+{
+    bool hasInput;      // If true, lfeBuffer holds the input's LFE channel.
+    float levelFrom;
+    float levelTo;
+    float sendFrom;
+    float sendTo;
+};
+
+// Adds the input's LFE channel (in lfeBuffer) and the LFE send of the direct sound (in monoBuffer) to out, rendered in
+// an output format. Both are at the level of the spatialized direct sound: speakerLevel is the gain that makes
+// energy-preserving panning as loud as binaural rendering.
+void addLFE(State* effect,
+            const OutputFormat& format,
+            const LFEGains& gains,
+            IPLAudioBuffer& out)
+{
+    auto binaural = format.binaural && effect->directBinaural;
+    auto numChannels = binaural ? 2 : format.numChannels;
+    auto lfeChannel = binaural ? -1 : lfeChannelForNumChannels(numChannels);
+    auto level = effect->spectralBinauralEffect->hrtf().speakerLevel();
+    auto numSamples = out.numSamples;
+
+    const float* lfe = gains.hasInput ? effect->lfeBuffer.data[0] : nullptr;
+    const float* mono = effect->monoBuffer.data[0];
+    auto sending = (lfeChannel >= 0) && (gains.sendFrom > 0.0f || gains.sendTo > 0.0f);
+
+    if (lfeChannel >= 0)
+    {
+        if (!lfe && !sending)
+            return;
+
+        auto* speaker = out.data[lfeChannel];
+        for (auto i = 0; i < numSamples; ++i)
+        {
+            auto t = static_cast<float>(i + 1) / numSamples;
+            auto value = 0.0f;
+            if (lfe)
+                value += lfe[i] * (gains.levelFrom + t * (gains.levelTo - gains.levelFrom));
+            if (sending)
+                value += mono[i] * (gains.sendFrom + t * (gains.sendTo - gains.sendFrom));
+
+            speaker[i] += level * value;
+        }
+    }
+    else if (lfe)
+    {
+        // Without an LFE speaker (or binaurally, in both ears), the LFE channel plays evenly on all speakers, as
+        // much power in all as on one LFE speaker. The send goes nowhere: the direct sound is already there.
+        auto spread = level / sqrtf(static_cast<float>(numChannels));
+        for (auto c = 0; c < numChannels; ++c)
+        {
+            auto* speaker = out.data[c];
+            for (auto i = 0; i < numSamples; ++i)
+            {
+                auto t = static_cast<float>(i + 1) / numSamples;
+                speaker[i] += spread * lfe[i] * (gains.levelFrom + t * (gains.levelTo - gains.levelFrom));
+            }
+        }
+    }
+}
+
+// Renders the direct path in an output format, into the first channels of out: the direct sound, then the LFE. Returns
+// true if the effect used has a tail remaining.
+bool renderDirectPath(State* effect,
+                      const OutputFormat& format,
+                      int speakerPanningEffect,
+                      bool renderTail,
+                      const IPLVector3& direction,
+                      const LFEGains& lfeGains,
+                      IPLAudioBuffer& out)
+{
+    auto hasTail = renderDirectSound(effect, format, speakerPanningEffect, renderTail, direction, out);
+
+    if (!renderTail)
+        addLFE(effect, format, lfeGains, out);
+
+    return hasTail;
+}
+
 FMOD_RESULT F_CALL process(FMOD_DSP_STATE* state,
                            unsigned int length,
                            const FMOD_DSP_BUFFER_ARRAY* inBuffers,
@@ -1121,8 +1356,21 @@ FMOD_RESULT F_CALL process(FMOD_DSP_STATE* state,
 
     if (operation == FMOD_DSP_PROCESS_QUERY)
     {
-        if (!initFmodOutBufferFormat(inBuffers, outBuffers, state, effect->outputFormat))
+        if (!outBuffers)
             return FMOD_ERR_DSP_DONTPROCESS;
+
+        OutputFormat format{};
+        if (!getOutputFormat(inBuffers, state, effect->outputFormat, format) || !SpeakerPanningEffect::isSupported(format.numChannels))
+            return FMOD_ERR_DSP_DONTPROCESS;
+
+        updateRenderedFormat(effect, format);
+
+        // While crossfading, output the wider of the two formats; the narrower fills its first channels.
+        auto numChannels = effect->renderedFormat.numChannels;
+        if (effect->outputFadePosition < kOutputFadeSamples)
+            numChannels = std::max(numChannels, effect->fadingFormat.numChannels);
+
+        setFmodOutBufferFormat(outBuffers, numChannels);
 
         if (inputsIdle)
         {
@@ -1160,7 +1408,9 @@ FMOD_RESULT F_CALL process(FMOD_DSP_STATE* state,
         // Make sure that audio processing state has been initialized. If initialization fails, stop and emit silence.
         // TODO: if nothing is initialized, do some fallback processing (passthrough, panning, or something like that).
         auto initFlags = lazyInit(state, numChannelsIn, numChannelsOut);
-        if (!(initFlags & INIT_DIRECTAUDIOBUFFERS) || !(initFlags & INIT_BINAURALEFFECT) || !(initFlags & INIT_DIRECTEFFECT))
+        // Steam Audio's binaural effect is not required: without it (for instance, at sampling rates its default HRTF
+        // has no data for, such as 96 kHz), binaural rendering uses the spectral HRTF.
+        if (!(initFlags & INIT_DIRECTAUDIOBUFFERS) || !(initFlags & INIT_DIRECTEFFECT) || !effect->spectralBinauralEffect)
             return FMOD_ERR_DSP_SILENCE;
 
         if (gNewHRTFWritten)
@@ -1213,53 +1463,57 @@ FMOD_RESULT F_CALL process(FMOD_DSP_STATE* state,
         if (effect->directState == IPL_AUDIOEFFECTSTATE_TAILREMAINING)
             effect->hasTail = true;
 
-        bool directBinaural = numChannelsOut == 2 && effect->directBinaural && !gHRTFDisabled;
-        if (directBinaural)
+        // A 5.1, 7.1 or 7.1.4 input's LFE channel is not spatialized: it is left out of the downmix, and keeps its
+        // weight among the input's channels, which the downmix averages.
+        auto lfeChannel = lfeChannelForSpeakerMode(inBuffers->speakermode, numChannelsIn);
+        downmixWithoutChannel(effect->directBuffer, lfeChannel, effect->monoBuffer);
+
+        LFEGains lfeGains{};
+        lfeGains.hasInput = (lfeChannel >= 0);
+        lfeGains.levelTo = lfeGainForDecibels(effect->lfeLevel);
+        lfeGains.levelFrom = effect->prevLFEGain;
+        lfeGains.sendTo = lfeGainForDecibels(effect->lfeSend);
+        lfeGains.sendFrom = effect->prevLFESendGain;
+
+        if (lfeGains.hasInput)
         {
-            if (effect->shouldProcessTail && !tailStartedDirect)
+            auto weight = 1.0f / (numChannelsIn - 1);
+            for (auto i = 0; i < effect->lfeBuffer.numSamples; ++i)
             {
-                if (effect->binauralState == IPL_AUDIOEFFECTSTATE_TAILREMAINING)
-                {
-                    effect->binauralState = iplBinauralEffectGetTail(effect->binauralEffect, &effect->outBuffer);
-                    tailStartedDirect = true;
-                }
+                effect->lfeBuffer.data[0][i] = weight * effect->directBuffer.data[lfeChannel][i];
             }
-            else
-            {
-                IPLBinauralEffectParams binauralParams{};
-                binauralParams.direction = direction;
-                binauralParams.interpolation = effect->hrtfInterpolation;
-                binauralParams.spatialBlend = 1.0f;
-                binauralParams.hrtf = gHRTF[0];
-
-                effect->binauralState = iplBinauralEffectApply(effect->binauralEffect, &binauralParams, &effect->directBuffer, &effect->outBuffer);
-            }
-
-            if (effect->binauralState == IPL_AUDIOEFFECTSTATE_TAILREMAINING)
-                effect->hasTail = true;
         }
-        else
-        {
-            iplAudioBufferDownmix(gContext, &effect->directBuffer, &effect->monoBuffer);
 
-            if (effect->shouldProcessTail && !tailStartedDirect)
+        auto renderTail = effect->shouldProcessTail && !tailStartedDirect;
+
+        if (renderDirectPath(effect, effect->renderedFormat, effect->activeSpeakerPanningEffect, renderTail, direction, lfeGains, effect->outBuffer))
+            effect->hasTail = true;
+
+        if (effect->outputFadePosition < kOutputFadeSamples)
+        {
+            for (auto i = 0; i < effect->fadeBuffer.numChannels; ++i)
             {
-                if (effect->panningState == IPL_AUDIOEFFECTSTATE_TAILREMAINING)
+                memset(effect->fadeBuffer.data[i], 0, effect->fadeBuffer.numSamples * sizeof(float));
+            }
+
+            if (renderDirectPath(effect, effect->fadingFormat, 1 - effect->activeSpeakerPanningEffect, renderTail, direction, lfeGains, effect->fadeBuffer))
+                effect->hasTail = true;
+
+            auto numFadeSamples = std::min(static_cast<int>(frameSize), kOutputFadeSamples - effect->outputFadePosition);
+            for (auto i = 0; i < numChannelsOut; ++i)
+            {
+                const float* fading = (i < effect->fadingFormat.numChannels) ? effect->fadeBuffer.data[i] : nullptr;
+                float* rendered = effect->outBuffer.data[i];
+
+                for (auto j = 0; j < numFadeSamples; ++j)
                 {
-                    effect->panningState = iplPanningEffectGetTail(effect->panningEffect, &effect->outBuffer);
-                    tailStartedDirect = true;
+                    auto weight = static_cast<float>(effect->outputFadePosition + j + 1) / kOutputFadeSamples;
+                    auto before = (fading) ? fading[j] : 0.0f;
+                    rendered[j] = before + weight * (rendered[j] - before);
                 }
             }
-            else
-            {
-                IPLPanningEffectParams panningParams{};
-                panningParams.direction = direction;
 
-                effect->panningState = iplPanningEffectApply(effect->panningEffect, &panningParams, &effect->monoBuffer, &effect->outBuffer);
-            }
-
-            if (effect->panningState == IPL_AUDIOEFFECTSTATE_TAILREMAINING)
-                effect->hasTail = true;
+            effect->outputFadePosition += numFadeSamples;
         }
 
         auto startDirectGain = effect->prevDirectMixLevel * effect->prevDistanceAttenuation;
@@ -1270,6 +1524,8 @@ FMOD_RESULT F_CALL process(FMOD_DSP_STATE* state,
         }
         effect->prevDirectMixLevel = effect->directMixLevel;
         effect->prevDistanceAttenuation = effect->lastDistanceAttenuation;
+        effect->prevLFEGain = lfeGains.levelTo;
+        effect->prevLFESendGain = lfeGains.sendTo;
 
         if (effect->simulationSource[0])
         {
@@ -1277,9 +1533,9 @@ FMOD_RESULT F_CALL process(FMOD_DSP_STATE* state,
             iplSourceGetOutputs(effect->simulationSource[0], static_cast<IPLSimulationFlags>(IPL_SIMULATIONFLAGS_REFLECTIONS | IPL_SIMULATIONFLAGS_PATHING), &simulationOutputs);
 
             if (effect->applyReflections &&
-                (initFlags & INIT_REFLECTIONAUDIOBUFFERS) && (initFlags & INIT_REFLECTIONEFFECT) && (initFlags && INIT_AMBISONICSEFFECT))
+                (initFlags & INIT_REFLECTIONAUDIOBUFFERS) && (initFlags & INIT_REFLECTIONEFFECT) && (initFlags & INIT_AMBISONICSEFFECT))
             {
-                iplAudioBufferDownmix(gContext, &effect->inBuffer, &effect->monoBuffer);
+                downmixWithoutChannel(effect->inBuffer, lfeChannel, effect->monoBuffer);
 
                 applyVolumeRamp(effect->prevReflectionsMixLevel, effect->reflectionsMixLevel, frameSize, effect->monoBuffer.data[0]);
                 effect->prevReflectionsMixLevel = effect->reflectionsMixLevel;
@@ -1330,7 +1586,7 @@ FMOD_RESULT F_CALL process(FMOD_DSP_STATE* state,
                         ambisonicsParams.order = gSimulationSettings.maxOrder;
                         ambisonicsParams.hrtf = gHRTF[0];
                         ambisonicsParams.orientation = listenerCoordinates;
-                        ambisonicsParams.binaural = numChannelsOut == 2 && !gHRTFDisabled && (effect->reflectionsBinaural) ? IPL_TRUE : IPL_FALSE;
+                        ambisonicsParams.binaural = numChannelsOut == 2 && effect->renderedFormat.binaural && (effect->reflectionsBinaural) ? IPL_TRUE : IPL_FALSE;
 
                         effect->ambisonicsState = iplAmbisonicsDecodeEffectApply(effect->ambisonicsEffect, &ambisonicsParams, &effect->reflectionsBuffer, &effect->reflectionsSpatializedBuffer);
                     }
@@ -1338,14 +1594,15 @@ FMOD_RESULT F_CALL process(FMOD_DSP_STATE* state,
                     if (effect->ambisonicsState == IPL_AUDIOEFFECTSTATE_TAILREMAINING)
                         effect->hasTail = true;
 
+                    reorderSpeakerChannelsForFMOD(effect->reflectionsSpatializedBuffer);
                     iplAudioBufferMix(gContext, &effect->reflectionsSpatializedBuffer, &effect->outBuffer);
                 }
             }
 
             if (effect->applyPathing &&
-                (initFlags & INIT_REFLECTIONAUDIOBUFFERS) && (initFlags & INIT_PATHEFFECT) && (initFlags && INIT_AMBISONICSEFFECT))
+                (initFlags & INIT_REFLECTIONAUDIOBUFFERS) && (initFlags & INIT_PATHEFFECT) && (initFlags & INIT_AMBISONICSEFFECT))
             {
-                iplAudioBufferDownmix(gContext, &effect->inBuffer, &effect->monoBuffer);
+                downmixWithoutChannel(effect->inBuffer, lfeChannel, effect->monoBuffer);
 
                 applyVolumeRamp(effect->prevPathingMixLevel, effect->pathingMixLevel, frameSize, effect->monoBuffer.data[0]);
                 effect->prevPathingMixLevel = effect->pathingMixLevel;
@@ -1362,7 +1619,7 @@ FMOD_RESULT F_CALL process(FMOD_DSP_STATE* state,
                 {
                     IPLPathEffectParams pathParams = simulationOutputs.pathing;
                     pathParams.order = gSimulationSettings.maxOrder;
-                    pathParams.binaural = numChannelsOut == 2 && !gHRTFDisabled && (effect->pathingBinaural) ? IPL_TRUE : IPL_FALSE;
+                    pathParams.binaural = numChannelsOut == 2 && effect->renderedFormat.binaural && (effect->pathingBinaural) ? IPL_TRUE : IPL_FALSE;
                     pathParams.hrtf = gHRTF[0];
                     pathParams.listener = listenerCoordinates;
                     pathParams.normalizeEQ = (effect->pathingNormalizeEQ) ? IPL_TRUE : IPL_FALSE;
@@ -1373,6 +1630,7 @@ FMOD_RESULT F_CALL process(FMOD_DSP_STATE* state,
                 if (effect->pathState == IPL_AUDIOEFFECTSTATE_TAILREMAINING)
                     effect->hasTail = true;
 
+                reorderSpeakerChannelsForFMOD(effect->reflectionsSpatializedBuffer);
                 iplAudioBufferMix(gContext, &effect->reflectionsSpatializedBuffer, &effect->outBuffer);
             }
         }

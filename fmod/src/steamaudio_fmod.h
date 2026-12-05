@@ -39,6 +39,48 @@
 #include "library.h"
 
 
+// --------------------------------------------------------------------------------------------------------------------
+// API Types
+// --------------------------------------------------------------------------------------------------------------------
+
+extern "C" {
+
+/**
+ *  How Steam Audio effects render: binaurally for headphones, or panned to speakers. FMOD cannot tell headphones
+ *  from stereo speakers, so the game chooses, typically from a player setting.
+ */
+typedef enum IPLFMODOutputMode
+{
+    /** Binaural if an effect's output format (its \c OUTPUT_FORMAT parameter) is stereo, otherwise panned to
+     *  speakers. This is the default. */
+    IPL_FMODOUTPUTMODE_AUTO,
+
+    /** Always binaural stereo, whatever FMOD's speaker mode. */
+    IPL_FMODOUTPUTMODE_HEADPHONES,
+
+    /** Always panned to speakers. */
+    IPL_FMODOUTPUTMODE_SPEAKERS,
+} IPLFMODOutputMode;
+
+/**
+ *  The speaker layout that Steam Audio effects pan to when rendering for speakers.
+ */
+typedef enum IPLFMODSpeakerLayout
+{
+    /** Each effect's output format (its \c OUTPUT_FORMAT parameter). This is the default. */
+    IPL_FMODSPEAKERLAYOUT_FROMOUTPUTFORMAT,
+    IPL_FMODSPEAKERLAYOUT_MONO,
+    IPL_FMODSPEAKERLAYOUT_STEREO,
+    IPL_FMODSPEAKERLAYOUT_QUADRAPHONIC,
+    IPL_FMODSPEAKERLAYOUT_SURROUND_5_0,
+    IPL_FMODSPEAKERLAYOUT_SURROUND_5_1,
+    IPL_FMODSPEAKERLAYOUT_SURROUND_7_1,
+    /** 7.1 plus four height speakers. Needed for 7.1.4 in FMOD Studio, whose 7.1.4 setup runs the mixer in 7.1. */
+    IPL_FMODSPEAKERLAYOUT_SURROUND_7_1_4,
+} IPLFMODSpeakerLayout;
+
+}
+
 namespace SteamAudioFMOD {
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -59,6 +101,23 @@ enum ParameterSpeakerFormatType
     PARAMETER_FROM_INPUT,
 };
 
+enum ParameterHRTFInterpolationType
+{
+    PARAMETER_HRTF_NEAREST,
+    PARAMETER_HRTF_BILINEAR,
+    PARAMETER_HRTF_SPECTRAL,
+};
+
+// The format an effect renders to.
+struct OutputFormat
+{
+    bool binaural;      // If true, HRTF-based rendering is allowed, and numChannels is 2.
+    int numChannels;
+
+    bool operator==(const OutputFormat& other) const { return binaural == other.binaural && numChannels == other.numChannels; }
+    bool operator!=(const OutputFormat& other) const { return !(*this == other); }
+};
+
 
 // --------------------------------------------------------------------------------------------------------------------
 // Global State
@@ -75,6 +134,8 @@ extern std::atomic<bool> gIsSimulationSettingsValid;
 extern std::atomic<bool> gNewReverbSourceWritten;
 extern std::atomic<bool> gNewReflectionMixerWritten;
 extern std::atomic<bool> gHRTFDisabled;
+extern std::atomic<IPLFMODOutputMode> gOutputMode;
+extern std::atomic<IPLFMODSpeakerLayout> gSpeakerLayout;
 
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -83,6 +144,28 @@ extern std::atomic<bool> gHRTFDisabled;
 
 // Returns an IPLSpeakerLayout that corresponds to a given number of channels.
 IPLSpeakerLayout speakerLayoutForNumChannels(int numChannels);
+
+// Returns true if two speaker layouts returned by speakerLayoutForNumChannels are the same.
+bool isSameSpeakerLayout(const IPLSpeakerLayout& a,
+                         const IPLSpeakerLayout& b);
+
+// Puts a buffer rendered by Steam Audio for speakerLayoutForNumChannels into FMOD's channel order. Only 7.1 differs:
+// Steam Audio puts the back pair before the side pair.
+void reorderSpeakerChannelsForFMOD(IPLAudioBuffer& buffer);
+
+// Returns the index of the LFE channel of an FMOD buffer in a speaker mode (3 for 5.1, 7.1 and 7.1.4), or -1.
+int lfeChannelForSpeakerMode(FMOD_SPEAKERMODE speakerMode,
+                             int numChannels);
+
+// Returns the index of the LFE channel of a speaker layout with a number of channels (as getOutputFormat returns), or
+// -1 if it has none.
+int lfeChannelForNumChannels(int numChannels);
+
+// Averages all channels of in except excludedChannel into the single channel of out. With no channel to exclude
+// (excludedChannel < 0), this is iplAudioBufferDownmix.
+void downmixWithoutChannel(const IPLAudioBuffer& in,
+                           int excludedChannel,
+                           IPLAudioBuffer& out);
 
 // Returns the Ambisonics order corresponding to a given number of channels.
 int orderForNumChannels(int numChannels);
@@ -139,11 +222,24 @@ bool isRunningInEditor();
 // Creates a context and default HRTF. Should only be called if isRunningInEditor returns true.
 void initContextAndDefaultHRTF(IPLAudioSettings audioSettings);
 
-// Initialize FMOD's outBuffer (output format, channel count, mask). Returns true on success.
-bool initFmodOutBufferFormat(const FMOD_DSP_BUFFER_ARRAY* inBuffers, 
+// Determines the format an effect renders to, from its output format parameter, the global output mode, and the global
+// speaker layout. Returns false if the format is not supported.
+bool getOutputFormat(const FMOD_DSP_BUFFER_ARRAY* inBuffers,
+                     FMOD_DSP_STATE* state,
+                     ParameterSpeakerFormatType outputFormat,
+                     OutputFormat& format);
+
+// Sets FMOD's outBuffer format (channel count, mask, speaker mode) for a channel count returned by getOutputFormat.
+void setFmodOutBufferFormat(FMOD_DSP_BUFFER_ARRAY* outBuffers,
+                            int numChannels);
+
+// Initialize FMOD's outBuffer (output format, channel count, mask). Returns true on success. If format is not null,
+// it receives the format the effect should render to.
+bool initFmodOutBufferFormat(const FMOD_DSP_BUFFER_ARRAY* inBuffers,
                              FMOD_DSP_BUFFER_ARRAY* outBuffers,
                              FMOD_DSP_STATE* state,
-                             ParameterSpeakerFormatType outputFormat);
+                             ParameterSpeakerFormatType outputFormat,
+                             OutputFormat* format = nullptr);
 
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -307,12 +403,14 @@ typedef enum IPLSpatializerParams
     /**
      *  **Type**: `FMOD_DSP_PARAMETER_TYPE_INT`
      *
-     *  **Range**: 0 to 1.
+     *  **Range**: 0 to 2.
      *
      *  Controls how HRTFs are interpolated when the source moves relative to the listener.
      *
      *  - `0`: Nearest-neighbor interpolation.
      *  - `1`: Bilinear interpolation.
+     *  - `2`: Spectral interpolation (default). Always uses the default HRTF (CIPIC subject 124), not the HRTF set with
+     *         \c iplFMODSetHRTF. Delays and filters are interpolated separately, so moving sources don't comb filter.
      */
     IPL_SPATIALIZE_HRTF_INTERPOLATION,
 
@@ -577,6 +675,28 @@ typedef enum IPLSpatializerParams
      */
     IPL_SPATIALIZE_DISTANCEATTENUATION_OVERRIDE,
 
+    /**
+     *  **Type**: `FMOD_DSP_PARAMETER_TYPE_FLOAT`
+     *
+     *  **Range**: -80 to 20 dB. Default 0 dB.
+     *
+     *  Level of the input's LFE channel (channel 3 of a 5.1, 7.1 or 7.1.4 input). The LFE channel is not
+     *  spatialized: it goes to the LFE speaker, evenly to all speakers of a layout without one, or to both ears when
+     *  rendering binaurally. Its level follows the direct path's distance attenuation and mix level. -80 dB mutes it.
+     */
+    IPL_SPATIALIZE_LFE_LEVEL,
+
+    /**
+     *  **Type**: `FMOD_DSP_PARAMETER_TYPE_FLOAT`
+     *
+     *  **Range**: -80 to 0 dB. Default -80 dB (off).
+     *
+     *  Level at which the spatialized direct sound is also sent to the LFE speaker, relative to its level on the
+     *  other speakers. Only used when rendering to speakers with an LFE speaker (5.1, 7.1 and 7.1.4). The send is
+     *  full-band: the playback chain's bass management low-passes the LFE.
+     */
+    IPL_SPATIALIZE_LFE_SEND,
+
     /** The number of parameters in this effect. */
     IPL_SPATIALIZE_NUM_PARAMS
 } IPLSpatializerParams;
@@ -726,5 +846,22 @@ F_EXPORT void F_CALL iplFMODRemoveSource(IPLint32 handle);
  *  \param[in]  disabled    Whether or not HRTF-based binaural rendering should be disabled.
  */
 F_EXPORT void F_CALL iplFMODSetHRTFDisabled(bool disabled);
+
+/**
+ *  Specifies whether Steam Audio DSP effects render binaurally for headphones or pan to speakers. Can be called at any
+ *  time; playing sounds crossfade to the new mode over about 20 ms. If HRTF is globally disabled using
+ *  \c iplFMODSetHRTFDisabled, effects always pan to speakers.
+ *
+ *  \param[in]  mode        The output mode. Defaults to \c IPL_FMODOUTPUTMODE_AUTO.
+ */
+F_EXPORT void F_CALL iplFMODSetOutputMode(IPLFMODOutputMode mode);
+
+/**
+ *  Specifies the speaker layout that Steam Audio DSP effects pan to when rendering for speakers. Can be called at any
+ *  time; playing sounds crossfade to the new layout over about 20 ms.
+ *
+ *  \param[in]  layout      The speaker layout. Defaults to \c IPL_FMODSPEAKERLAYOUT_FROMOUTPUTFORMAT.
+ */
+F_EXPORT void F_CALL iplFMODSetSpeakerLayout(IPLFMODSpeakerLayout layout);
 
 }

@@ -69,6 +69,9 @@ namespace SteamAudio
 
         public virtual void SetHRTFDisabled(bool disabled) 
         { }
+
+        public virtual void SetOutput(OutputMode mode, OutputSpeakerLayout speakerLayout)
+        { }
     }
 
     public abstract class AudioEngineStateHelpers

@@ -46,6 +46,7 @@ struct State
 {
     bool binaural;
     ParameterSpeakerFormatType outputFormat;
+    OutputFormat renderedFormat;
 
     IPLAudioBuffer reflectionsBuffer;
     IPLAudioBuffer inBuffer;
@@ -132,7 +133,7 @@ InitFlags lazyInit(FMOD_DSP_STATE* state,
     {
         status = IPL_STATUS_SUCCESS;
 
-        if (effect->ambisonicsEffect && effect->ambisonicsEffectSettingsBackup.speakerLayout.type != speakerLayoutForNumChannels(numChannelsOut).type)
+        if (effect->ambisonicsEffect && !isSameSpeakerLayout(effect->ambisonicsEffectSettingsBackup.speakerLayout, speakerLayoutForNumChannels(numChannelsOut)))
         {
             iplAmbisonicsDecodeEffectReset(effect->ambisonicsEffect);
             iplAmbisonicsDecodeEffectRelease(&effect->ambisonicsEffect);
@@ -192,6 +193,7 @@ void reset(FMOD_DSP_STATE* state)
 
     effect->binaural = false;
     effect->outputFormat = ParameterSpeakerFormatType::PARAMETER_FROM_MIXER;
+    effect->renderedFormat = {false, 0};
 
     effect->mixerState = IPL_AUDIOEFFECTSTATE_TAILCOMPLETE;
     effect->ambisonicsState = IPL_AUDIOEFFECTSTATE_TAILCOMPLETE;
@@ -218,7 +220,7 @@ FMOD_RESULT F_CALL release(FMOD_DSP_STATE* state)
     iplReflectionMixerRelease(&effect->reflectionMixer);
     iplAmbisonicsDecodeEffectRelease(&effect->ambisonicsEffect);
 
-    delete state->plugindata;
+    delete effect;
 
     return FMOD_OK;
 }
@@ -307,7 +309,7 @@ FMOD_RESULT F_CALL process(FMOD_DSP_STATE* state,
     if (operation == FMOD_DSP_PROCESS_QUERY)
     {
         auto effect = reinterpret_cast<State*>(state->plugindata);
-        if (!initFmodOutBufferFormat(inBuffers, outBuffers, state, effect->outputFormat))
+        if (!initFmodOutBufferFormat(inBuffers, outBuffers, state, effect->outputFormat, &effect->renderedFormat))
             return FMOD_ERR_DSP_DONTPROCESS;
 
         if (inputsIdle)
@@ -397,13 +399,15 @@ FMOD_RESULT F_CALL process(FMOD_DSP_STATE* state,
             ambisonicsParams.order = gSimulationSettings.maxOrder;
             ambisonicsParams.hrtf = gHRTF[0];
             ambisonicsParams.orientation = listenerCoordinates;
-            ambisonicsParams.binaural = numChannelsOut == 2 && !gHRTFDisabled && (effect->binaural) ? IPL_TRUE : IPL_FALSE;
+            ambisonicsParams.binaural = numChannelsOut == 2 && effect->renderedFormat.binaural && (effect->binaural) ? IPL_TRUE : IPL_FALSE;
 
             effect->ambisonicsState = iplAmbisonicsDecodeEffectApply(effect->ambisonicsEffect, &ambisonicsParams, &effect->reflectionsBuffer, &effect->outBuffer);
         }
 
         if (effect->ambisonicsState == IPL_AUDIOEFFECTSTATE_TAILREMAINING)
             effect->hasTail = true;
+
+        reorderSpeakerChannelsForFMOD(effect->outBuffer);
 
         iplAudioBufferDeinterleave(gContext, in, &effect->inBuffer);
         iplAudioBufferMix(gContext, &effect->inBuffer, &effect->outBuffer);

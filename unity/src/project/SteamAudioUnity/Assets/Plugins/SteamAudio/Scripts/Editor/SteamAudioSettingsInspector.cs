@@ -24,6 +24,8 @@ namespace SteamAudio
     {
         SerializedProperty mAudioEngine;
         SerializedProperty mHRTFDisabled;
+        SerializedProperty mOutputMode;
+        SerializedProperty mOutputSpeakerLayout;
         SerializedProperty mPerspectiveCorrection;
         SerializedProperty mPerspectiveCorrectionFactor;
         SerializedProperty mHRTFVolumeNormalizationType;
@@ -79,6 +81,8 @@ namespace SteamAudio
         {
             mAudioEngine = serializedObject.FindProperty("audioEngine");
             mHRTFDisabled = serializedObject.FindProperty("hrtfDisabled");
+            mOutputMode = serializedObject.FindProperty("outputMode");
+            mOutputSpeakerLayout = serializedObject.FindProperty("outputSpeakerLayout");
             mPerspectiveCorrection = serializedObject.FindProperty("perspectiveCorrection");
             mPerspectiveCorrectionFactor = serializedObject.FindProperty("perspectiveCorrectionFactor");
             mHRTFVolumeGainDB = serializedObject.FindProperty("hrtfVolumeGainDB");
@@ -129,6 +133,12 @@ namespace SteamAudio
 
             EditorGUILayout.PropertyField(mAudioEngine);
             EditorGUILayout.PropertyField(mHRTFDisabled, new UnityEngine.GUIContent("Disable HRTF Globally", "Disable HRTF rendering for all events/sources. Useful when the end user is using speakers instead of headphones."));
+
+            if (((AudioEngineType) mAudioEngine.enumValueIndex) == AudioEngineType.FMODStudio)
+            {
+                EditorGUILayout.PropertyField(mOutputMode, new UnityEngine.GUIContent("Output Mode", "Auto: binaural if an event's output format is stereo, otherwise speakers. Headphones: always binaural. Speakers: always panned to speakers. Can be changed while playing; sounds crossfade."));
+                EditorGUILayout.PropertyField(mOutputSpeakerLayout, new UnityEngine.GUIContent("Speaker Layout", "The layout to pan to when rendering for speakers. From Output Format uses each event's Output Format; 7.1.4 needs to be set here, since FMOD Studio runs its 7.1.4 mixer in 7.1."));
+            }
             EditorGUILayout.PropertyField(mPerspectiveCorrection, new UnityEngine.GUIContent("Enable Perspective Correction"));
 
             if (mPerspectiveCorrection.boolValue)

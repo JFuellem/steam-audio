@@ -51,6 +51,14 @@ namespace SteamAudio
 
             FMODStudioAPI.iplFMODSetHRTFDisabled(disabled);
         }
+
+        public override void SetOutput(OutputMode mode, OutputSpeakerLayout speakerLayout)
+        {
+            base.SetOutput(mode, speakerLayout);
+
+            FMODStudioAPI.iplFMODSetOutputMode(mode);
+            FMODStudioAPI.iplFMODSetSpeakerLayout(speakerLayout);
+        }
     }
 
     public sealed class FMODStudioAudioEngineStateHelpers : AudioEngineStateHelpers

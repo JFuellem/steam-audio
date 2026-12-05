@@ -5,8 +5,16 @@
 */build/windows-vs****-*
 */build/osx
 
+# Finder / Explorer metadata
+.DS_Store
+Thumbs.db
+
 # Build results
 fmod/lib
+fmod/bin
+fmod/dist
+
+fmod/include/fmod
 
 unreal/src/SteamAudioUnreal/Plugins/SteamAudio/Source/SteamAudioSDK/lib
 unreal/src/SteamAudioUnreal/Plugins/FMODStudio/Binaries

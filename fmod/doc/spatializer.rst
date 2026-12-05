@@ -12,6 +12,10 @@ HRTF Interpolation
 
     -  *Bilinear*: Uses an HRTF generated after interpolating from four directions nearest to the direction of the source, for which HRTF data is available. This may result in smoother audio for some kinds of sources when the listener looks around, but has higher CPU usage (up to 2x).
 
+    -  *Spectral* (default): Splits each measured HRTF into a per-ear delay and a minimum-phase filter, and interpolates them separately: the delays linearly, and the filters over a triangulation of the measured directions, using filters rebuilt from averaged log spectra at the triangles' edge midpoints. This avoids the comb filtering of blending filters whose delays differ, and changes crossfade over 128 samples. Always uses the default HRTF (CIPIC subject 124), ignoring any custom HRTF set by the game.
+
+    In speaker output, sources are panned instead (see *Output Modes* below), and this setting has no effect.
+
 Distance Attenuation
     Specifies how distance attenuation is calculated and applied to the event.
 
@@ -122,3 +126,25 @@ Apply HRTF To Pathing
 
 Pathing Mix Level
     The contribution of pathing to the overall mix for this event. Lower values reduce the contribution more.
+
+LFE Level
+    Level of the event's LFE channel, when its input is 5.1, 7.1 or 7.1.4 (channel 3). The LFE channel is never spatialized, and is left out of what the direct sound, reflections and pathing spatialize. It plays on the LFE speaker; with speakers but no LFE speaker, evenly on all speakers; binaurally, in both ears. It keeps its weight among the input's channels (which are averaged before spatialization), and follows the direct sound's distance attenuation, filtering and **Direct Mix Level**. -80 dB mutes it. Default: 0 dB.
+
+LFE Send
+    Also sends the spatialized direct sound (after distance attenuation, air absorption, occlusion and transmission) to the LFE speaker, at this level relative to the other speakers. Only used when rendering to speakers with an LFE speaker (5.1, 7.1 and 7.1.4). The send is full-band, like FMOD's own LFE: low-pass it in bass management. Default: -80 dB (off).
+
+Output Modes
+------------
+
+FMOD cannot tell headphones from stereo speakers, so the game chooses how Steam Audio effects render, with ``iplFMODSetOutputMode`` (in Unity, **Output Mode** in the Steam Audio Settings, when the audio engine is FMOD Studio):
+
+-  *Auto* (default): binaural if an effect's **Output Format** is stereo, otherwise panned to speakers.
+-  *Headphones*: always binaural stereo.
+-  *Speakers*: always panned to speakers.
+
+``iplFMODSetSpeakerLayout`` (in Unity, **Speaker Layout**) sets the layout to pan to: each effect's **Output Format** by default, or mono, stereo, quad, 5.0, 5.1, 7.1 or 7.1.4. Set 7.1.4 explicitly when using FMOD Studio's 7.1.4 setup, whose mixer runs in 7.1.
+
+Both can change while sounds play; each spatializer crossfades its direct sound to the new format over 1024 samples. Speakers are panned between neighboring speakers of each ring, crossfading to the height speakers by elevation, and play as loud as binaural rendering on average over directions (about +2.9 dB over energy-preserving panning). Stereo speakers are treated as left and right (+-90 degrees), so sounds ahead and behind stay centered. **Disable HRTF Globally** still forces speakers.
+
+The direct sound is panned to ITU-R BS.775 and Dolby 7.1.4 angles. Reflections, pathing and reverb are decoded by Steam Audio: to its own quad, 5.1 and 7.1 layouts (fronts at +-45 degrees, surrounds and backs at +-135, 7.1 sides at +-90), reordered to FMOD's channel order, and to the angles above for 5.0 and 7.1.4. Nothing but the LFE channel and the **LFE Send** reaches the LFE speaker.
+

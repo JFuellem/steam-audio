@@ -16,6 +16,7 @@
 
 #include "steamaudio_fmod.h"
 
+#include <algorithm>
 #include <exception>
 
 #if defined(IPL_OS_MACOSX)
@@ -47,6 +48,8 @@ std::atomic<bool> gIsSimulationSettingsValid{ false };
 std::atomic<bool> gNewReverbSourceWritten{ false };
 std::atomic<bool> gNewReflectionMixerWritten{ false };
 std::atomic<bool> gHRTFDisabled{ false };
+std::atomic<IPLFMODOutputMode> gOutputMode{ IPL_FMODOUTPUTMODE_AUTO };
+std::atomic<IPLFMODSpeakerLayout> gSpeakerLayout{ IPL_FMODSPEAKERLAYOUT_FROMOUTPUTFORMAT };
 
 std::shared_ptr<SourceManager> gSourceManager;
 
@@ -54,6 +57,19 @@ std::shared_ptr<SourceManager> gSourceManager;
 // --------------------------------------------------------------------------------------------------------------------
 // Helper Functions
 // --------------------------------------------------------------------------------------------------------------------
+
+// Speaker directions in Steam Audio's coordinate system, in FMOD's channel order, for the layouts Steam Audio has no
+// built-in type for. LFE speakers are at the origin.
+IPLVector3 gSurround50Speakers[] = {
+    {-0.5f, 0.0f, -0.866025f}, {0.5f, 0.0f, -0.866025f}, {0.0f, 0.0f, -1.0f},
+    {-0.939693f, 0.0f, 0.342020f}, {0.939693f, 0.0f, 0.342020f},
+};
+
+IPLVector3 gSurround714Speakers[] = {
+    {-0.5f, 0.0f, -0.866025f}, {0.5f, 0.0f, -0.866025f}, {0.0f, 0.0f, -1.0f}, {0.0f, 0.0f, 0.0f},
+    {-1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {-0.5f, 0.0f, 0.866025f}, {0.5f, 0.0f, 0.866025f},
+    {-0.5f, 0.707107f, -0.5f}, {0.5f, 0.707107f, -0.5f}, {-0.5f, 0.707107f, 0.5f}, {0.5f, 0.707107f, 0.5f},
+};
 
 IPLSpeakerLayout speakerLayoutForNumChannels(int numChannels)
 {
@@ -74,7 +90,81 @@ IPLSpeakerLayout speakerLayoutForNumChannels(int numChannels)
     else
         speakerLayout.type = IPL_SPEAKERLAYOUTTYPE_CUSTOM;
 
+    if (numChannels == 5)
+        speakerLayout.speakers = gSurround50Speakers;
+    else if (numChannels == 12)
+        speakerLayout.speakers = gSurround714Speakers;
+
     return speakerLayout;
+}
+
+bool isSameSpeakerLayout(const IPLSpeakerLayout& a,
+                         const IPLSpeakerLayout& b)
+{
+    return (a.type == b.type && a.numSpeakers == b.numSpeakers);
+}
+
+void reorderSpeakerChannelsForFMOD(IPLAudioBuffer& buffer)
+{
+    // Steam Audio's built-in 7.1 layout is FL FR C LFE BL BR SL SR; FMOD's is FL FR C LFE SL SR BL BR.
+    if (buffer.numChannels != 8)
+        return;
+
+    for (auto i = 4; i < 6; ++i)
+    {
+        std::swap_ranges(buffer.data[i], buffer.data[i] + buffer.numSamples, buffer.data[i + 2]);
+    }
+}
+
+int lfeChannelForSpeakerMode(FMOD_SPEAKERMODE speakerMode,
+                             int numChannels)
+{
+    switch (speakerMode)
+    {
+    case FMOD_SPEAKERMODE_5POINT1:
+    case FMOD_SPEAKERMODE_7POINT1:
+    case FMOD_SPEAKERMODE_7POINT1POINT4:
+        return (numChannels > 3) ? 3 : -1;
+    default:
+        return -1;
+    }
+}
+
+int lfeChannelForNumChannels(int numChannels)
+{
+    return (numChannels == 6 || numChannels == 8 || numChannels == 12) ? 3 : -1;
+}
+
+void downmixWithoutChannel(const IPLAudioBuffer& in,
+                           int excludedChannel,
+                           IPLAudioBuffer& out)
+{
+    if (excludedChannel < 0 || excludedChannel >= in.numChannels || in.numChannels < 2)
+    {
+        iplAudioBufferDownmix(gContext, const_cast<IPLAudioBuffer*>(&in), &out);
+        return;
+    }
+
+    auto mono = out.data[0];
+    auto numSamples = std::min(in.numSamples, out.numSamples);
+    memset(mono, 0, numSamples * sizeof(float));
+
+    for (auto i = 0; i < in.numChannels; ++i)
+    {
+        if (i == excludedChannel)
+            continue;
+
+        for (auto j = 0; j < numSamples; ++j)
+        {
+            mono[j] += in.data[i][j];
+        }
+    }
+
+    auto scale = 1.0f / (in.numChannels - 1);
+    for (auto j = 0; j < numSamples; ++j)
+    {
+        mono[j] *= scale;
+    }
 }
 
 int orderForNumChannels(int numChannels)
@@ -244,87 +334,177 @@ void initContextAndDefaultHRTF(IPLAudioSettings audioSettings)
     }
 }
 
-bool initFmodOutBufferFormat(const FMOD_DSP_BUFFER_ARRAY* inBuffers, 
-                             FMOD_DSP_BUFFER_ARRAY* outBuffers,
-                             FMOD_DSP_STATE* state,
-                             ParameterSpeakerFormatType outputFormat)
+namespace {
+
+int numChannelsForSpeakerMode(FMOD_SPEAKERMODE speakerMode)
 {
-	if (!inBuffers || !outBuffers || !state || !state->functions)
-	{
-		return false;
-	}
-    
+    switch (speakerMode)
+    {
+    case FMOD_SPEAKERMODE_MONO:
+        return 1;
+    case FMOD_SPEAKERMODE_STEREO:
+        return 2;
+    case FMOD_SPEAKERMODE_QUAD:
+        return 4;
+    case FMOD_SPEAKERMODE_SURROUND:
+        return 5;
+    case FMOD_SPEAKERMODE_5POINT1:
+        return 6;
+    case FMOD_SPEAKERMODE_7POINT1:
+        return 8;
+    case FMOD_SPEAKERMODE_7POINT1POINT4:
+        return 12;
+    default:
+        return 0;
+    }
+}
+
+int numChannelsForSpeakerLayout(IPLFMODSpeakerLayout speakerLayout)
+{
+    switch (speakerLayout)
+    {
+    case IPL_FMODSPEAKERLAYOUT_MONO:
+        return 1;
+    case IPL_FMODSPEAKERLAYOUT_STEREO:
+        return 2;
+    case IPL_FMODSPEAKERLAYOUT_QUADRAPHONIC:
+        return 4;
+    case IPL_FMODSPEAKERLAYOUT_SURROUND_5_0:
+        return 5;
+    case IPL_FMODSPEAKERLAYOUT_SURROUND_5_1:
+        return 6;
+    case IPL_FMODSPEAKERLAYOUT_SURROUND_7_1:
+        return 8;
+    case IPL_FMODSPEAKERLAYOUT_SURROUND_7_1_4:
+        return 12;
+    default:
+        return 0;
+    }
+}
+
+}
+
+bool getOutputFormat(const FMOD_DSP_BUFFER_ARRAY* inBuffers,
+                     FMOD_DSP_STATE* state,
+                     ParameterSpeakerFormatType outputFormat,
+                     OutputFormat& format)
+{
+    if (!inBuffers || !state || !state->functions)
+        return false;
+
     // platforms speaker mode
     FMOD_SPEAKERMODE mixerMode = {};
     // final speaker mode
     FMOD_SPEAKERMODE outputMode = {};
     state->functions->getspeakermode(state, &mixerMode, &outputMode);
 
-	int bufferNumChannels = 0;
-	FMOD_CHANNELMASK bufferChannelMask;
-    FMOD_SPEAKERMODE outputSpeakerMode = {};
-    
-    switch (outputFormat) {
-        case PARAMETER_FROM_MIXER:
-            outputSpeakerMode = mixerMode;
-            break;
-        case PARAMETER_FROM_FINAL_OUTPUT:
-            outputSpeakerMode = outputMode;
-            break;
-        case PARAMETER_FROM_INPUT:
-            outputSpeakerMode = inBuffers->speakermode;
-            break;
-        default:
-            // Missing switch case
-            return false;
+    FMOD_SPEAKERMODE speakerMode = {};
+    switch (outputFormat)
+    {
+    case PARAMETER_FROM_MIXER:
+        speakerMode = mixerMode;
+        break;
+    case PARAMETER_FROM_FINAL_OUTPUT:
+        speakerMode = outputMode;
+        break;
+    case PARAMETER_FROM_INPUT:
+        speakerMode = inBuffers->speakermode;
+        break;
+    default:
+        return false;
     }
 
-	switch (outputSpeakerMode)
-	{
-	case FMOD_SPEAKERMODE_MONO:
-		bufferNumChannels = 1;
-		bufferChannelMask = FMOD_CHANNELMASK_MONO;
-		break;
-	case FMOD_SPEAKERMODE_STEREO:
-		bufferNumChannels = 2;
-		bufferChannelMask = FMOD_CHANNELMASK_STEREO;
-		break;
-	case FMOD_SPEAKERMODE_QUAD:
-		bufferNumChannels = 4;
-		bufferChannelMask = FMOD_CHANNELMASK_QUAD;
-		break;
-	case FMOD_SPEAKERMODE_SURROUND:
-		bufferNumChannels = 5;
-		bufferChannelMask = FMOD_CHANNELMASK_SURROUND;
-		break;
-	case FMOD_SPEAKERMODE_5POINT1:
-		bufferNumChannels = 6;
-		bufferChannelMask = FMOD_CHANNELMASK_5POINT1;
-		break;
-	case FMOD_SPEAKERMODE_7POINT1:
-		bufferNumChannels = 8;
-		bufferChannelMask = FMOD_CHANNELMASK_7POINT1;
-		break;
-	case FMOD_SPEAKERMODE_7POINT1POINT4:
-		bufferNumChannels = 8;
-		bufferChannelMask = FMOD_CHANNELMASK_7POINT1;
-		outputSpeakerMode = FMOD_SPEAKERMODE_7POINT1;
-		break;
-	default:
-		// Unsupported output format, prevent processing
-		return false;
-	}
+    auto numChannels = numChannelsForSpeakerMode(speakerMode);
+    if (numChannels == 0)
+        return false;
 
-	for (size_t i = 0; i < outBuffers->numbuffers; i++)
-	{
-		outBuffers->buffernumchannels[i] = bufferNumChannels;
-		outBuffers->bufferchannelmask[i] = bufferChannelMask;
-	}
+    auto mode = gOutputMode.load();
+    auto binaural = (mode == IPL_FMODOUTPUTMODE_HEADPHONES) || (mode == IPL_FMODOUTPUTMODE_AUTO && numChannels == 2);
+    if (gHRTFDisabled)
+        binaural = false;
 
-	// Accept the input format by setting the output format to what the plugin can support for that input format
-	outBuffers->speakermode = outputSpeakerMode;
+    if (binaural)
+    {
+        numChannels = 2;
+    }
+    else
+    {
+        auto layoutNumChannels = numChannelsForSpeakerLayout(gSpeakerLayout.load());
+        if (layoutNumChannels > 0)
+            numChannels = layoutNumChannels;
+    }
 
-	return true;
+    format.binaural = binaural;
+    format.numChannels = numChannels;
+    return true;
+}
+
+void setFmodOutBufferFormat(FMOD_DSP_BUFFER_ARRAY* outBuffers,
+                            int numChannels)
+{
+    FMOD_CHANNELMASK channelMask = 0;
+    FMOD_SPEAKERMODE speakerMode = FMOD_SPEAKERMODE_DEFAULT;
+
+    switch (numChannels)
+    {
+    case 1:
+        channelMask = FMOD_CHANNELMASK_MONO;
+        speakerMode = FMOD_SPEAKERMODE_MONO;
+        break;
+    case 2:
+        channelMask = FMOD_CHANNELMASK_STEREO;
+        speakerMode = FMOD_SPEAKERMODE_STEREO;
+        break;
+    case 4:
+        channelMask = FMOD_CHANNELMASK_QUAD;
+        speakerMode = FMOD_SPEAKERMODE_QUAD;
+        break;
+    case 5:
+        channelMask = FMOD_CHANNELMASK_SURROUND;
+        speakerMode = FMOD_SPEAKERMODE_SURROUND;
+        break;
+    case 6:
+        channelMask = FMOD_CHANNELMASK_5POINT1;
+        speakerMode = FMOD_SPEAKERMODE_5POINT1;
+        break;
+    case 8:
+        channelMask = FMOD_CHANNELMASK_7POINT1;
+        speakerMode = FMOD_SPEAKERMODE_7POINT1;
+        break;
+    case 12:
+        // FMOD has no channel mask for 7.1.4; the speaker mode implies the channel order.
+        speakerMode = FMOD_SPEAKERMODE_7POINT1POINT4;
+        break;
+    }
+
+    for (auto i = 0; i < outBuffers->numbuffers; i++)
+    {
+        outBuffers->buffernumchannels[i] = numChannels;
+        outBuffers->bufferchannelmask[i] = channelMask;
+    }
+
+    outBuffers->speakermode = speakerMode;
+}
+
+bool initFmodOutBufferFormat(const FMOD_DSP_BUFFER_ARRAY* inBuffers, 
+                             FMOD_DSP_BUFFER_ARRAY* outBuffers,
+                             FMOD_DSP_STATE* state,
+                             ParameterSpeakerFormatType outputFormat,
+                             OutputFormat* format /* = nullptr */)
+{
+    if (!outBuffers)
+        return false;
+
+    OutputFormat resolvedFormat{};
+    if (!getOutputFormat(inBuffers, state, outputFormat, resolvedFormat))
+        return false;
+
+    setFmodOutBufferFormat(outBuffers, resolvedFormat.numChannels);
+
+    if (format)
+        *format = resolvedFormat;
+
+    return true;
 }
 
 
@@ -563,4 +743,14 @@ void F_CALL iplFMODRemoveSource(IPLint32 handle)
 void F_CALL iplFMODSetHRTFDisabled(bool disabled)
 {
     gHRTFDisabled = disabled;
+}
+
+void F_CALL iplFMODSetOutputMode(IPLFMODOutputMode mode)
+{
+    gOutputMode = mode;
+}
+
+void F_CALL iplFMODSetSpeakerLayout(IPLFMODSpeakerLayout layout)
+{
+    gSpeakerLayout = layout;
 }

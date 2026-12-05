@@ -532,6 +532,7 @@ namespace SteamAudio
                 return;
 
             mAudioEngineState.SetHRTFDisabled(SteamAudioSettings.Singleton.hrtfDisabled);
+            mAudioEngineState.SetOutput(SteamAudioSettings.Singleton.outputMode, SteamAudioSettings.Singleton.outputSpeakerLayout);
             var perspectiveCorrection = GetPerspectiveCorrection();
             mAudioEngineState.SetPerspectiveCorrection(perspectiveCorrection);
 

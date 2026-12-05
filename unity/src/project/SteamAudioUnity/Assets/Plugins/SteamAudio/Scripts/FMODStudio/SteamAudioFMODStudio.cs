@@ -79,5 +79,19 @@ namespace SteamAudio
         [DllImport("phonon_fmod")]
 #endif
         public static extern void iplFMODSetHRTFDisabled(bool disabled);
+
+#if (UNITY_IOS || UNITY_WEBGL) && !UNITY_EDITOR
+        [DllImport("__Internal")]
+#else
+        [DllImport("phonon_fmod")]
+#endif
+        public static extern void iplFMODSetOutputMode(OutputMode mode);
+
+#if (UNITY_IOS || UNITY_WEBGL) && !UNITY_EDITOR
+        [DllImport("__Internal")]
+#else
+        [DllImport("phonon_fmod")]
+#endif
+        public static extern void iplFMODSetSpeakerLayout(OutputSpeakerLayout speakerLayout);
     }
 }

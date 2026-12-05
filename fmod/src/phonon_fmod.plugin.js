@@ -55,6 +55,8 @@ studio.plugins.registerPluginDescription("Steam Audio Spatializer", {
 		"PathMixLevel": {displayName: "Pathing Mix Level"},
 		"OutputFormat": {displayName: "Output Format"},
 		"PathNormEQ": {displayName: "Normalize Pathing EQ"},
+		"LFELevel": {displayName: "LFE Level"},
+		"LFESend": {displayName: "LFE Send"},
 	},
 	deckUi: {
 		deckWidgetType: studio.ui.deckWidgetType.Layout,
@@ -339,6 +341,20 @@ studio.plugins.registerPluginDescription("Steam Audio Spatializer", {
 							{
 								deckWidgetType: studio.ui.deckWidgetType.Dial,
 								binding: "PathMixLevel",
+							}
+						]
+					},
+					{
+						deckWidgetType: studio.ui.deckWidgetType.Layout,
+						layout: studio.ui.layoutType.HBoxLayout,
+						items: [
+							{
+								deckWidgetType: studio.ui.deckWidgetType.Dial,
+								binding: "LFELevel",
+							},
+							{
+								deckWidgetType: studio.ui.deckWidgetType.Dial,
+								binding: "LFESend",
 							}
 						]
 					}
