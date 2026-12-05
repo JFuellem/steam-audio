@@ -752,8 +752,24 @@ if (NOT FMOD_LIB_DIR STREQUAL "")
             COMMAND     ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_SOURCE_DIR}/phonon.h ${FMOD_INCLUDE_DIR}
             COMMAND     ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_BINARY_DIR}/phonon_version.h ${FMOD_INCLUDE_DIR}
             COMMAND     ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_SOURCE_DIR}/phonon_interfaces.h ${FMOD_INCLUDE_DIR}
-            COMMAND     ${CMAKE_COMMAND} -E copy $<TARGET_FILE:phonon> ${FMOD_LIB_DIR}
         )
+
+        if (IPL_OS_MACOS)
+            # CMake's Xcode generator runs post-build steps before code signing, so copy libphonon.dylib in a
+            # dependent target after Xcode signs it.
+            add_custom_target(phonon_copy_fmod ALL
+                COMMAND     ${CMAKE_COMMAND} -E make_directory ${FMOD_LIB_DIR}
+                COMMAND     ${CMAKE_COMMAND} -E copy $<TARGET_FILE:phonon> ${FMOD_LIB_DIR}
+                VERBATIM
+            )
+            add_dependencies(phonon_copy_fmod phonon)
+        else()
+            add_custom_command(
+                TARGET      phonon
+                POST_BUILD
+                COMMAND     ${CMAKE_COMMAND} -E copy $<TARGET_FILE:phonon> ${FMOD_LIB_DIR}
+            )
+        endif()
     endif()
 
     if (IPL_OS_MACOS)

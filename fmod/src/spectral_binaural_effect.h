@@ -35,7 +35,8 @@ class SpectralBinauralEffect
 {
 public:
     // Not real-time safe: prepares the HRTF if needed and allocates.
-    SpectralBinauralEffect(int samplingRate);
+    SpectralBinauralEffect(IPLContext context,
+                           int samplingRate);
 
     void reset();
 

@@ -24,17 +24,9 @@
 #include <mutex>
 #include <unordered_map>
 
-namespace ipl {
-typedef uint8_t byte_t;
-}
-
 namespace SteamAudioFMOD {
 
 namespace {
-
-// The same data Steam Audio's default HRTF is built from. Included here with internal linkage, so it doesn't clash
-// with the core's copy when both are linked statically.
-#include "../../core/src/core/cipic_124.inl"
 
 const double kPi = 3.14159265358979323846;
 
@@ -86,9 +78,11 @@ void fft(Spectrum& a,
 class DefaultHRTFData
 {
 public:
-    DefaultHRTFData()
+    explicit DefaultHRTFData(IPLContext context)
     {
-        const ipl::byte_t* readPointer = gDefaultHrtfData;
+        const uint8_t* readPointer = iplGetDefaultHRTFData(context);
+        if (!readPointer)
+            return;
 
         auto magic = readUInt(readPointer);
         auto version = readUInt(readPointer);
@@ -101,7 +95,7 @@ public:
         readPointer += 8 * numHRIRs;
 
         auto numSamplingRates = readUInt(readPointer);
-        const ipl::byte_t* data = readPointer + 8 * numSamplingRates;
+        const uint8_t* data = readPointer + 8 * numSamplingRates;
         for (auto i = 0u; i < numSamplingRates; ++i)
         {
             auto samplingRate = readUInt(readPointer);
@@ -136,10 +130,10 @@ public:
     int numHRIRSamples = 0;
 
 private:
-    const ipl::byte_t* positions = nullptr;
-    const ipl::byte_t* hrirs = nullptr;
+    const uint8_t* positions = nullptr;
+    const uint8_t* hrirs = nullptr;
 
-    static uint32_t readUInt(const ipl::byte_t*& readPointer)
+    static uint32_t readUInt(const uint8_t*& readPointer)
     {
         uint32_t value;
         memcpy(&value, readPointer, sizeof(value));
@@ -147,7 +141,7 @@ private:
         return value;
     }
 
-    static float readFloat(const ipl::byte_t* readPointer)
+    static float readFloat(const uint8_t* readPointer)
     {
         float value;
         memcpy(&value, readPointer, sizeof(value));
@@ -319,7 +313,8 @@ uint64_t edgeKey(int a,
 // SpectralHRTF
 // --------------------------------------------------------------------------------------------------------------------
 
-std::shared_ptr<const SpectralHRTF> SpectralHRTF::get(int samplingRate)
+std::shared_ptr<const SpectralHRTF> SpectralHRTF::get(IPLContext context,
+                                                      int samplingRate)
 {
     static std::mutex mutex;
     static std::map<int, std::weak_ptr<const SpectralHRTF>> cache;
@@ -329,18 +324,19 @@ std::shared_ptr<const SpectralHRTF> SpectralHRTF::get(int samplingRate)
     auto hrtf = cache[samplingRate].lock();
     if (!hrtf)
     {
-        hrtf = std::make_shared<const SpectralHRTF>(samplingRate);
+        hrtf = std::make_shared<const SpectralHRTF>(context, samplingRate);
         cache[samplingRate] = hrtf;
     }
 
     return hrtf;
 }
 
-SpectralHRTF::SpectralHRTF(int samplingRate)
+SpectralHRTF::SpectralHRTF(IPLContext context,
+                           int samplingRate)
     : mMaxDelay(0)
     , mSpeakerLevel(1.0f)
 {
-    DefaultHRTFData data;
+    DefaultHRTFData data(context);
     if (!data.valid)
         return;
 

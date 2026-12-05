@@ -201,6 +201,8 @@ public:
 
     virtual IPLerror createReconstructor(const IPLReconstructorSettings* settings,
                                          IReconstructor** reconstructor) override;
+
+    virtual const IPLuint8* getDefaultHRTFData() override;
 };
 
 }

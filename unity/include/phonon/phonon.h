@@ -1454,6 +1454,14 @@ IPLAPI IPLHRTF IPLCALL iplHRTFRetain(IPLHRTF hrtf);
 */
 IPLAPI void IPLCALL iplHRTFRelease(IPLHRTF* hrtf);
 
+/** Returns a pointer to the raw default CIPIC HRTF data embedded in Steam Audio.
+
+    \param  context         The context used to initialize Steam Audio.
+
+    \return Pointer to the embedded default HRTF data bytes, or \c NULL if \c context is \c NULL.
+*/
+IPLAPI const IPLuint8* IPLCALL iplGetDefaultHRTFData(IPLContext context);
+
 /** \} */
 
 

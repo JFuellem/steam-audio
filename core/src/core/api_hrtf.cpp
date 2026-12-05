@@ -25,6 +25,8 @@ using namespace ipl;
 #include "api_context.h"
 #include "api_hrtf.h"
 
+extern ipl::byte_t gDefaultHrtfData[];
+
 namespace api {
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -106,6 +108,11 @@ IPLerror CContext::createHRTF(IPLAudioSettings* audioSettings,
     }
 
     return IPL_STATUS_SUCCESS;
+}
+
+const IPLuint8* CContext::getDefaultHRTFData()
+{
+    return ::gDefaultHrtfData;
 }
 
 }

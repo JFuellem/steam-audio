@@ -52,7 +52,8 @@ public:
     };
 
     // Returns the shared HRTF for the given sampling rate, preparing it if no one holds it. Not real-time safe.
-    static std::shared_ptr<const SpectralHRTF> get(int samplingRate);
+    static std::shared_ptr<const SpectralHRTF> get(IPLContext context,
+                                                   int samplingRate);
 
     // Calculates the filters and delays for a direction in the HRTF frame (+x right, +y up, +z ahead). Real-time
     // safe.
@@ -66,7 +67,8 @@ public:
     // ears' K-weighted energy for pink noise, averaged over the sphere. Binaural is the level reference.
     float speakerLevel() const { return mSpeakerLevel; }
 
-    explicit SpectralHRTF(int samplingRate);
+    SpectralHRTF(IPLContext context,
+                 int samplingRate);
 
 private:
     // Per measurement and ear: kHRIRSize samples, left ear first.

@@ -210,6 +210,8 @@ public:
 
     virtual IPLerror createReconstructor(const IPLReconstructorSettings* settings,
                                          IReconstructor** reconstructor) = 0;
+
+    virtual const IPLuint8* getDefaultHRTFData() = 0;
 };
 
 class ISerializedObject
@@ -1263,6 +1265,14 @@ void IPLCALL iplHRTFRelease(IPLHRTF* hrtf)
     reinterpret_cast<api::IHRTF*>(*hrtf)->release();
 
     *hrtf = nullptr;
+}
+
+const IPLuint8* IPLCALL iplGetDefaultHRTFData(IPLContext context)
+{
+    if (!context)
+        return nullptr;
+
+    return reinterpret_cast<api::IContext*>(context)->getDefaultHRTFData();
 }
 
 IPLerror IPLCALL iplPanningEffectCreate(IPLContext context,

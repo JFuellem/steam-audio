@@ -71,8 +71,9 @@ bool areSimilar(const SpectralHRTF::HRIR& a,
 // SpectralBinauralEffect
 // --------------------------------------------------------------------------------------------------------------------
 
-SpectralBinauralEffect::SpectralBinauralEffect(int samplingRate)
-    : mHRTF(SpectralHRTF::get(samplingRate))
+SpectralBinauralEffect::SpectralBinauralEffect(IPLContext context,
+                                               int samplingRate)
+    : mHRTF(SpectralHRTF::get(context, samplingRate))
 {
     mHistorySize = 1;
     while (mHistorySize < kSteadyFilterSize + mHRTF->maxDelay() + 8)

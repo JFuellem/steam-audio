@@ -48,14 +48,14 @@ studio.plugins.registerPluginDescription("Steam Audio Spatializer", {
 		"TransLow": {displayName: "Trans. Low"},
 		"TransMid": {displayName: "Trans. Mid"},
 		"TransHigh": {displayName: "Trans. High"},
-		"DirMixLevel": {displayName: "Direct Mix Level"},
+		"DirMixLevel": {displayName: "Direct"},
 		"ReflBinaural": {displayName: "Apply HRTF To Reflections"},
-		"ReflMixLevel": {displayName: "Reflections Mix Level"},
+		"ReflMixLevel": {displayName: "Refl."},
 		"PathBinaural": {displayName: "Apply HRTF To Pathing"},
-		"PathMixLevel": {displayName: "Pathing Mix Level"},
+		"PathMixLevel": {displayName: "Pathing"},
 		"OutputFormat": {displayName: "Output Format"},
 		"PathNormEQ": {displayName: "Normalize Pathing EQ"},
-		"LFELevel": {displayName: "LFE Level"},
+		"LFELevel": {displayName: "LFE Lvl"},
 		"LFESend": {displayName: "LFE Send"},
 	},
 	deckUi: {
@@ -101,7 +101,7 @@ studio.plugins.registerPluginDescription("Steam Audio Spatializer", {
 				maximumWidth: 150,
 				spacing: 8,
 				contentsMargins: {left: 4, right: 4},
-				alignment: studio.ui.alignment.AlignBottom,
+				alignment: studio.ui.alignment.AlignTop,
 				isFramed: true,
 				items: [
 					{
@@ -327,13 +327,14 @@ studio.plugins.registerPluginDescription("Steam Audio Spatializer", {
 				isFramed: true,
 				items: [
 					{
-						deckWidgetType: studio.ui.deckWidgetType.Dial,
-						binding: "DirMixLevel",
-					},
-					{
 						deckWidgetType: studio.ui.deckWidgetType.Layout,
 						layout: studio.ui.layoutType.HBoxLayout,
+						spacing: 8,
 						items: [
+							{
+								deckWidgetType: studio.ui.deckWidgetType.Dial,
+								binding: "DirMixLevel",
+							},
 							{
 								deckWidgetType: studio.ui.deckWidgetType.Dial,
 								binding: "ReflMixLevel",
@@ -347,6 +348,7 @@ studio.plugins.registerPluginDescription("Steam Audio Spatializer", {
 					{
 						deckWidgetType: studio.ui.deckWidgetType.Layout,
 						layout: studio.ui.layoutType.HBoxLayout,
+						spacing: 8,
 						items: [
 							{
 								deckWidgetType: studio.ui.deckWidgetType.Dial,

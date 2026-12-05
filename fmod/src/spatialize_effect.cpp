@@ -273,6 +273,11 @@ InitFlags lazyInit(FMOD_DSP_STATE* state,
 
     auto effect = reinterpret_cast<State*>(state->plugindata);
 
+    if (!effect->spectralBinauralEffect)
+    {
+        effect->spectralBinauralEffect.reset(new SpectralBinauralEffect(gContext, audioSettings.samplingRate));
+    }
+
     auto status = IPL_STATUS_SUCCESS;
 
     if (numChannelsOut > 0)
@@ -526,11 +531,7 @@ FMOD_RESULT F_CALL create(FMOD_DSP_STATE* state)
     state->plugindata = new State();
     reset(state);
 
-    // Prepares the spectral HRTF here rather than in the mixer thread. It is shared by all effects.
-    auto samplingRate = 0;
-    state->functions->getsamplerate(state, &samplingRate);
-    reinterpret_cast<State*>(state->plugindata)->spectralBinauralEffect.reset(new SpectralBinauralEffect(samplingRate));
-
+    // Prepares the spectral HRTF via lazyInit here rather than in the mixer thread when gContext is available.
     lazyInit(state, 0, 0);
     return FMOD_OK;
 }
@@ -1188,7 +1189,8 @@ void updateRenderedFormat(State* effect,
 
         if (format.binaural)
         {
-            effect->spectralBinauralEffect->reset();
+            if (effect->spectralBinauralEffect)
+                effect->spectralBinauralEffect->reset();
             effect->spectralBinauralState = IPL_AUDIOEFFECTSTATE_TAILCOMPLETE;
 
             if (effect->binauralEffect)
